@@ -24,6 +24,9 @@ TRACK_BATCH = 100  # ProTrack's limit per /api/track call
 OFFLINE_AFTER_SECONDS = 15 * 60
 MOVING_SPEED_KMH = 5  # below this, GPS drift is treated as standing still
 RATE_LIMIT_BACKOFF_SECONDS = 120
+REFUSED_RETRY_SECONDS = 60 * 60
+MAX_REFUSALS_WITHOUT_SUCCESS = 12  # enough to find one bad tracker in a full batch
+MAX_REFUSALS_PER_POLL = 40
 CREDENTIAL_BACKOFF_SECONDS = 15 * 60  # do not hammer a wrong password into an account lock
 
 PLAYBACK_PAGE = 1000
@@ -197,6 +200,8 @@ async def sync_devices(db) -> Dict[str, int]:
             "missing_from_protrack": False,
         }
         current = existing.get(imei) or {}
+        if current.get("missing_from_protrack"):
+            fields["refused_until"] = 0  # back on the account: try it straight away
         # Only trackers nobody has decided on yet are matched automatically.
         if not current.get("vehicle_id") and not current.get("link_source"):
             vehicle_id, source = match_vehicle(fields["protrack_plate"], fields["device_name"], plates)
@@ -205,7 +210,10 @@ async def sync_devices(db) -> Dict[str, int]:
                 taken.add(vehicle_id)
                 linked += 1
         await db.trackers.update_one({"_id": imei}, {"$set": fields}, upsert=True)
-    for imei in set(existing) - seen:
+    if existing and not seen:
+        # More likely a ProTrack fault than every tracker being removed: keep polling them.
+        logger.warning("ProTrack returned an empty tracker list; keeping the known trackers")
+    for imei in set(existing) - seen if seen else ():
         await db.trackers.update_one({"_id": imei}, {"$set": {"missing_from_protrack": True}})
     await _set_status(db, last_device_sync_at=now_iso, trackers_total=len(seen))
     return {"trackers": len(seen), "auto_linked": linked}
@@ -216,23 +224,98 @@ def _batches(items: List[str], size: int) -> Iterable[List[str]]:
         yield items[start:start + size]
 
 
+async def _mark_offline(db, vehicle_id: str, imei: str, reason: str) -> None:
+    """Stop showing an old position as live. The position itself is kept."""
+    vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0, "last_location": 1}) or {}
+    location = vehicle.get("last_location") or {}
+    if str(location.get("imei")) != imei:
+        return
+    if location.get("tracker_state") == "OFFLINE" and location.get("tracker_state_reason") == reason:
+        return
+    offline = {
+        **location, "tracker_state": "OFFLINE", "tracker_state_reason": reason,
+        "speed_kmh": None, "engine_on": None,
+    }
+    # Matching the old value keeps a manual position saved in the meantime.
+    await db.vehicles.update_one({"id": vehicle_id, "last_location": location}, {"$set": {"last_location": offline}})
+
+
+async def _save_positions(db, records: List[Dict[str, Any]], by_imei: Dict[str, str], now: float) -> int:
+    updated = 0
+    for record in records:
+        vehicle_id = by_imei.get(str(record.get("imei")))
+        if not vehicle_id:
+            continue
+        vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0, "country": 1, "last_location": 1})
+        if not vehicle:
+            continue
+        location = merge_location(vehicle.get("last_location"), record, vehicle.get("country"), now)
+        await db.vehicles.update_one({"id": vehicle_id}, {"$set": {"last_location": location}})
+        updated += 1
+    return updated
+
+
 async def poll_positions(db, now: Optional[float] = None) -> Dict[str, int]:
+    """Save the latest position of every linked tracker.
+
+    ProTrack can refuse a whole request because of one tracker. A refused request is split in half
+    until the bad tracker is found. Found trackers are asked for separately, once an hour.
+    """
     now = time.time() if now is None else now
     trackers = await db.trackers.find({"vehicle_id": {"$nin": [None, ""]}}).to_list(10000)
     by_imei = {t["imei"]: t["vehicle_id"] for t in trackers}
-    updated = 0
-    for batch in _batches(sorted(by_imei), TRACK_BATCH):
-        body = await protrack_client.call(db, "/api/track", imeis=",".join(batch))
-        for record in body.get("record") or []:
-            vehicle_id = by_imei.get(str(record.get("imei")))
-            if not vehicle_id:
-                continue
-            vehicle = await db.vehicles.find_one({"id": vehicle_id}, {"_id": 0, "country": 1, "last_location": 1})
-            if not vehicle:
-                continue
-            location = merge_location(vehicle.get("last_location"), record, vehicle.get("country"), now)
-            await db.vehicles.update_one({"id": vehicle_id}, {"$set": {"last_location": location}})
-            updated += 1
+    normal: List[str] = []
+    retries: List[str] = []
+    for tracker in trackers:
+        imei = tracker["imei"]
+        refused_until = tracker.get("refused_until") or 0
+        if tracker.get("missing_from_protrack"):
+            await _mark_offline(db, by_imei[imei], imei, "Tracker removed from ProTrack")
+        elif refused_until > now:
+            await _mark_offline(db, by_imei[imei], imei, "ProTrack refused this tracker")
+        elif refused_until:
+            retries.append(imei)
+        else:
+            normal.append(imei)
+
+    pending = list(_batches(sorted(normal), TRACK_BATCH)) + [[imei] for imei in sorted(retries)]
+    updated = refusals = successes = 0
+    refused: List[str] = []
+    error: Optional[ProTrackError] = None
+    while pending:
+        batch = pending.pop(0)
+        try:
+            body = await protrack_client.call(db, "/api/track", imeis=",".join(batch))
+        except ProTrackError as exc:
+            if exc.code not in protrack_client.TRACKER_ERRORS:
+                error = exc
+                break
+            refusals += 1
+            if len(batch) == 1:
+                refused.append(batch[0])
+            else:
+                half = len(batch) // 2
+                pending[:0] = [batch[:half], batch[half:]]
+            # Nothing works, or too many calls: stop. Trackers found so far are skipped next time.
+            if (not successes and (not pending or refusals >= MAX_REFUSALS_WITHOUT_SUCCESS)) or (
+                pending and refusals >= MAX_REFUSALS_PER_POLL
+            ):
+                error = exc
+                break
+            continue
+        successes += 1
+        updated += await _save_positions(db, body.get("record") or [], by_imei, now)
+        if len(batch) == 1 and batch[0] in retries:
+            await db.trackers.update_one({"_id": batch[0]}, {"$set": {"refused_until": 0}})
+
+    # With no success at all, the account may be the problem, so no tracker is blamed.
+    if successes:
+        for imei in refused:
+            logger.warning("ProTrack refused tracker %s; retrying it in an hour", imei)
+            await db.trackers.update_one({"_id": imei}, {"$set": {"refused_until": now + REFUSED_RETRY_SECONDS}})
+            await _mark_offline(db, by_imei[imei], imei, "ProTrack refused this tracker")
+    if error:
+        raise error
     return {"linked": len(by_imei), "updated": updated}
 
 
@@ -262,7 +345,7 @@ async def run_cycle(db) -> Optional[Dict[str, Any]]:
         return None
     except ProTrackError as exc:
         backoff = 0
-        if exc.code == protrack_client.RATE_LIMITED:
+        if exc.code == protrack_client.RATE_LIMITED or exc.code in protrack_client.TRACKER_ERRORS:
             backoff = RATE_LIMIT_BACKOFF_SECONDS
         elif exc.code in protrack_client.CREDENTIAL_ERRORS:
             backoff = CREDENTIAL_BACKOFF_SECONDS
@@ -292,6 +375,8 @@ def _error_kind(code: Any) -> str:
         return "unreachable"
     if code == protrack_client.RATE_LIMITED:
         return "rate_limited"
+    if code in protrack_client.TRACKER_ERRORS:
+        return "refused"
     return "other"
 
 

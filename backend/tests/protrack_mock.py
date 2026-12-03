@@ -58,6 +58,7 @@ class MockState:
         self.token_expires = 0.0
         self.sign_ins = 0
         self.calls: List[str] = []
+        self.refused: set = set()  # any track request naming one of these fails with 10007
         self.fail_next: Optional[int] = None  # force the next call to return this error code
 
     def reset(self) -> None:
@@ -140,6 +141,8 @@ def track(access_token: Optional[str] = None, imeis: str = ""):
         return _error(10005, "Missing required parameter")
     if len(wanted) > 100:
         return _error(10006, "The parameter is out of range")
+    if state.refused.intersection(wanted):
+        return _error(10007, "Permission denied")
     now = int(time.time())
     records = []
     for device in state.devices:

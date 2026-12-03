@@ -315,6 +315,9 @@ async def backfill_once(db) -> int:
             try:
                 await _compute_day(db, imei, day)
             except ProTrackError as exc:
+                if exc.code in protrack_client.TRACKER_ERRORS:
+                    logger.warning("GPS metrics backfill skipped a tracker: %s (code %s)", exc, exc.code)
+                    break  # only this tracker; carry on with the next
                 logger.warning("GPS metrics backfill paused: %s (code %s)", exc, exc.code)
                 return done
             done += 1

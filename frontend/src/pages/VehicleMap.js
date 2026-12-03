@@ -250,6 +250,7 @@ const VehicleMap = () => {
                 {{
                   credentials: 'If the ProTrack password was changed, the server settings need the new one. Retrying in 15 minutes.',
                   unreachable: 'The server cannot reach ProTrack. ProTrack may be down, or the server has lost internet access. Retrying every 30 seconds.',
+                  refused: 'ProTrack refused the request. The provider may need to check the account. Retrying in 2 minutes.',
                   rate_limited: 'ProTrack asked us to slow down. Retrying in 2 minutes.',
                 }[status.error_kind] || 'Retrying every 30 seconds.'}
               </>

@@ -24,7 +24,11 @@ export const STATE_META = {
 // A GPS position older than this, from a tracker that is still online, is flagged as old.
 const OLD_FIX_MINUTES = 30;
 
+// With no update for this long, "Moving" or "Parked" can no longer be trusted.
+const OFFLINE_POLL_MINUTES = 15;
+
 export const locationState = (loc) => {
+  if (loc?.source === 'GPS' && loc.tracker_state && (minutesSince(loc.polled_at) ?? 0) > OFFLINE_POLL_MINUTES) return 'OFFLINE';
   if (loc?.source === 'GPS' && loc.tracker_state) return loc.tracker_state;
   return 'MANUAL';
 };

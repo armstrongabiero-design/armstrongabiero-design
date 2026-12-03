@@ -286,3 +286,82 @@ def test_status_reports_a_healthy_connection(protrack, fake_db, client):
     assert status["trackers_without_position"] == 0
     everything = client.get("/api/tracking/status", headers=auth("gfm")).json()
     assert (everything["trackers_total"], everything["trackers_linked"]) == (3, 2)
+
+
+# ---------------------------------------------------------------- trackers ProTrack refuses
+
+def _location(db, vehicle_id):
+    return next(v for v in db.vehicles.docs if v["id"] == vehicle_id).get("last_location") or {}
+
+
+def test_tracker_removed_from_protrack_does_not_stop_the_others(protrack, fake_db):
+    run(tracking_service.run_cycle(fake_db))
+    removed = imei_for("GH-1")
+    protrack.devices = [d for d in protrack.devices if d["imei"] != removed]
+    protrack.refused = {removed}
+    run(tracking_service.sync_devices(fake_db))
+    before = protrack.calls.count("/api/track")
+    later = time.time() + 60
+    assert run(tracking_service.poll_positions(fake_db, later))["updated"] == 1
+    assert protrack.calls.count("/api/track") == before + 1  # not even asked for
+    gone = _location(fake_db, "v_gh")
+    assert (gone["tracker_state"], gone["tracker_state_reason"]) == ("OFFLINE", "Tracker removed from ProTrack")
+    assert gone["latitude"]  # the last position is kept
+
+
+def test_refused_tracker_is_isolated_then_retried_after_an_hour(protrack, fake_db):
+    run(tracking_service.sync_devices(fake_db))
+    bad = imei_for("GH-1")
+    protrack.refused = {bad}
+    now = time.time()
+    assert run(tracking_service.poll_positions(fake_db, now))["updated"] == 1
+    calls = protrack.calls.count("/api/track")
+    run(tracking_service.poll_positions(fake_db, now + 30))
+    assert protrack.calls.count("/api/track") == calls + 1  # skipped while refused
+    protrack.refused = set()
+    assert run(tracking_service.poll_positions(fake_db, now + 3700))["updated"] == 2
+    assert run(tracking_service.poll_positions(fake_db, now + 3730))["updated"] == 2
+
+
+def test_account_wide_refusal_is_an_error_and_blames_no_tracker(protrack, fake_db):
+    run(tracking_service.sync_devices(fake_db))
+    protrack.refused = {d["imei"] for d in protrack.devices}
+    assert run(tracking_service.run_cycle(fake_db)) is None
+    status = run(tracking_service.get_status(fake_db))
+    assert (status["state"], status["error_kind"]) == ("error", "refused")
+    assert not any(t.get("refused_until") for t in fake_db.trackers.docs)
+    assert fake_db.integration_status.docs[0]["backoff_until"] > time.time()
+
+
+def test_five_refused_trackers_among_forty_two(protrack, fake_db):
+    protrack.plates = [f"GX-{n}" for n in range(42)]
+    protrack.reset()
+    for n, device in enumerate(protrack.devices):
+        fake_db.vehicles.docs.append({"id": f"x{n}", "country": "GH"})
+        fake_db.trackers.docs.append({"_id": device["imei"], "imei": device["imei"], "vehicle_id": f"x{n}"})
+    protrack.refused = {protrack.devices[n]["imei"] for n in (0, 9, 20, 31, 41)}
+    assert run(tracking_service.poll_positions(fake_db))["updated"] == 37
+    assert protrack.calls.count("/api/track") < 80
+
+
+def test_empty_tracker_list_does_not_mark_everything_removed(protrack, fake_db):
+    run(tracking_service.sync_devices(fake_db))
+    protrack.devices = []
+    run(tracking_service.sync_devices(fake_db))
+    assert not any(t.get("missing_from_protrack") for t in fake_db.trackers.docs)
+
+
+def test_backfill_continues_past_a_refused_tracker(protrack, fake_db, monkeypatch):
+    import driving_metrics
+    run(tracking_service.sync_devices(fake_db))
+    bad, good = imei_for("GH-1"), imei_for("LR 1")
+    fetched = []
+
+    async def compute(_db, imei, _day):
+        if imei == bad:
+            raise protrack_client.ProTrackError(10007)
+        fetched.append(imei)
+
+    monkeypatch.setattr(driving_metrics, "_compute_day", compute)
+    run(driving_metrics.backfill_once(fake_db))
+    assert good in fetched

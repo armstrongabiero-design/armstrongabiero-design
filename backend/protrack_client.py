@@ -31,6 +31,9 @@ ALLOWED_PATHS = frozenset({"/api/track", "/api/device/list", "/api/playback"})
 TOKEN_ERRORS = frozenset({10010, 10011, 10012, 10002, 10003})
 CREDENTIAL_ERRORS = frozenset({20001, 10016})
 RATE_LIMITED = 10009
+PERMISSION_DENIED = 10007
+# Errors that one tracker in a request can cause, so the others are still worth asking for.
+TRACKER_ERRORS = frozenset({PERMISSION_DENIED, 10013, 20005, 20046, 20089})
 
 ERROR_MESSAGES = {
     10000: "ProTrack system error",
